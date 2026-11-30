@@ -155,9 +155,7 @@ def compute_needed_woa_source_cells(regridder, mom6_mask, source_shape):
     n_unmapped = np.count_nonzero(np.diff(W_wet.indptr) == 0)
 
     if n_unmapped:
-        raise ValueError(
-            f"{n_unmapped} wet MOM6 cells have no regridding weights."
-        )
+        raise ValueError(f"{n_unmapped} wet MOM6 cells have no regridding weights.")
 
     if not np.all(np.isfinite(W_wet.data)):
         raise ValueError("Invalid regridding weights over wet MOM6 cells.")
@@ -293,8 +291,7 @@ def regrid_depth_var_to_mom6(
 
     if n_bad:
         raise ValueError(
-            f"Regridding resulted in {n_bad} invalid h2 values "
-            "in wet MOM6 cells."
+            f"Regridding resulted in {n_bad} invalid h2 values " "in wet MOM6 cells."
         )
 
     target_ds["h2"] = target_ds["h2"].where(target_ds["mask"] > 0, 0.0)
