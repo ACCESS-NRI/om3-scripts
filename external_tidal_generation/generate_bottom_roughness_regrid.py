@@ -285,16 +285,19 @@ def regrid_depth_var_to_mom6(
     target_ds["h2"] = regridder(depth_var_filled)
 
     # check MOM wet should not be nan
-    bad_cells = np.isnan(target_ds["h2"].values) & (mom6_mask > 0)
-    n_bad = np.sum(bad_cells)
-    if n_bad > 0:
+    h2 = target_ds["h2"].values
+    wet = np.asarray(mom6_mask) > 0
+
+    bad_cells = wet & (~np.isfinite(h2) | (h2 < 0))
+    n_bad = np.count_nonzero(bad_cells)
+
+    if n_bad:
         raise ValueError(
-            f"Regridding resulted in {n_bad} NaN values in wet MOM cells."
-            f"Check source data coverage and regridding method."
+            f"Regridding resulted in {n_bad} invalid h2 values "
+            "in wet MOM6 cells."
         )
 
-    # MOM does not like nans input, so fill any remaining nans (e.g. in dry cells) with 0.0
-    target_ds["h2"] = target_ds["h2"].fillna(0.0)
+    target_ds["h2"] = target_ds["h2"].where(target_ds["mask"] > 0, 0.0)
 
     # tidy up vars
     target_ds = target_ds.drop_vars(["lon_b", "lat_b", "mask"])
