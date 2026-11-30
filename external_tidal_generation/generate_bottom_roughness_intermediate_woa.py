@@ -148,6 +148,26 @@ def coriolis_f(lat: xr.DataArray) -> xr.DataArray:
     return 2 * Omega * np.sin(np.deg2rad(lat))
 
 
+def woa_buoyancy_frequency(
+    salinity: xr.DataArray, temperature: xr.DataArray
+) -> np.ndarray:
+    """
+    Compute TEOS-10 N^2 from WOA profiles ordered as (depth, lat, lon).
+    """
+    salinity, temperature = xr.align(salinity, temperature, join="exact")
+    lon = temperature.lon.values[None, None, :]
+    lat = temperature.lat.values[None, :, None]
+    pressure = gsw.p_from_z(-temperature.depth.values[:, None, None], lat)
+    absolute_salinity = gsw.SA_from_SP(salinity.values, pressure, lon, lat)
+    conservative_temperature = gsw.CT_from_t(
+        absolute_salinity, temperature.values, pressure
+    )
+    n2, _ = gsw.Nsquared(
+        absolute_salinity, conservative_temperature, pressure, lat, axis=0
+    )
+    return n2
+
+
 def compute_lambda(
     N2: xr.DataArray,
     lat: xr.DataArray,
@@ -710,24 +730,8 @@ def main():
         lat = temp_ds["lat"]
         depth = temp_ds["depth"]  # positive down, 1D(102)
 
-        # Build pressure p(depth, lat, lon); gsw uses z (positive up) so pass "-depth"
-        p2d = xr.DataArray(
-            gsw.p_from_z(-depth.values[:, None], lat.values[None, :]),
-            coords={"depth": depth, "lat": lat},
-            dims=("depth", "lat"),
-            name="pressure",
-        )
-        p3d = p2d.broadcast_like(sea_water_temp)
-
-        # Compute N^2
         print("Computing N^2...")
-        lat3 = lat.values[None, :, None]
-        N2, p_mid = gsw.Nsquared(
-            sea_water_salt,
-            sea_water_temp,
-            p3d,
-            lat3,
-        )
+        N2 = woa_buoyancy_frequency(sea_water_salt, sea_water_temp)
 
         depth_mid_values = 0.5 * (depth.values[:-1] + depth.values[1:])
         depth_mid = xr.DataArray(
