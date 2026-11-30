@@ -28,3 +28,23 @@ def test_woa_buoyancy_frequency():
             ct = gsw.CT_from_t(sa, temperature[:, j, i].values, pressure)
             expected, _ = gsw.Nsquared(sa, ct, pressure, lat)
             np.testing.assert_allclose(result[:, j, i], expected, atol=0, rtol=1e-12)
+
+
+def test_periodic_mean_depth_seam():
+    field = np.array([[10.0, 20.0, 30.0, 50.0], [14.0, 24.0, 34.0, 54.0]])
+    lon = np.array([-540.0, -180.0, 180.0, 540.0, 0.0])
+    lat = np.zeros_like(lon)
+
+    wrapped = woa.bilinear_interp(
+        field, -135.0, -45.0, 90.0, lon, lat, periodic_lon=True
+    )
+    ordinary = woa.bilinear_interp(field, -135.0, -45.0, 90.0, lon, lat)
+
+    np.testing.assert_array_equal(wrapped, [32.0, 32.0, 32.0, 32.0, 27.0])
+    np.testing.assert_array_equal(ordinary, [np.nan, np.nan, np.nan, np.nan, 27.0])
+
+    field[0, 0] = np.nan
+    wrapped = woa.bilinear_interp(
+        field, -135.0, -45.0, 90.0, lon, lat, periodic_lon=True
+    )
+    np.testing.assert_array_equal(wrapped, [np.nan, np.nan, np.nan, np.nan, 27.0])
