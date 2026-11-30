@@ -185,7 +185,6 @@ def build_source_ds(
     lat_b2d, lon_b2d = xr.broadcast(lat_b_1d, lon_b_1d)
 
     source_ds = xr.Dataset(
-        data_vars={"mask": (("lat", "lon"), depth_var.values)},
         coords={
             "lon": lon,
             "lat": lat,
