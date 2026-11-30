@@ -148,19 +148,24 @@ def compute_needed_woa_source_cells(regridder, mom6_mask, source_shape):
     # target_flat = W source_flat
     W = regridder.weights.data.tocsr()
 
-    target_flat = mom6_mask.ravel()
+    wet_target = np.flatnonzero(np.asarray(mom6_mask).ravel() > 0)
+    W_wet = W[wet_target].copy()
+    W_wet.eliminate_zeros()
 
-    wet_target = np.where(target_flat)
+    n_unmapped = np.count_nonzero(np.diff(W_wet.indptr) == 0)
 
-    W_wet = W[wet_target]  # keep only rows corresponding to wet target cells
+    if n_unmapped:
+        raise ValueError(
+            f"{n_unmapped} wet MOM6 cells have no regridding weights."
+        )
 
-    needed_source_indices = np.unique(W_wet.indices)
+    if not np.all(np.isfinite(W_wet.data)):
+        raise ValueError("Invalid regridding weights over wet MOM6 cells.")
 
-    needed_mask = np.zeros(source_shape[0] * source_shape[1], dtype=bool)
-    needed_mask[needed_source_indices] = True
+    needed_mask = np.zeros(np.prod(source_shape), dtype=bool)
+    needed_mask[W_wet.indices] = True
 
-    needed_mask = needed_mask.reshape(source_shape)
-    return needed_mask
+    return needed_mask.reshape(source_shape)
 
 
 def src_1d_corners(coord: xr.DataArray, name: str) -> xr.DataArray:
