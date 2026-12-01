@@ -391,19 +391,38 @@ def sample_synbath_polar_depth(
 
     i0_buf = int(np.floor((lon_min - synbath_lon_buf0) / synbath_res))
     i1_buf = int(np.ceil((lon_max - synbath_lon_buf0) / synbath_res))
-    j0 = int(np.floor((lat_min - synbath_lat0) / synbath_res))
-    j1 = int(np.ceil((lat_max - synbath_lat0) / synbath_res))
+    j0 = max(0, int(np.floor((lat_min - synbath_lat0) / synbath_res)))
+    j1 = min(
+        topog.sizes["lat"] - 1, int(np.ceil((lat_max - synbath_lat0) / synbath_res))
+    )
+    if j1 <= j0:
+        return None
+
+    # A complete period with cyclic neighbours covers wide or out-of-buffer
+    # requests without clipping the data away from its interpolation origin.
+    periodic_patch = (
+        i0_buf < 0 or i1_buf >= 3 * synbath_nlon or i1_buf - i0_buf >= synbath_nlon
+    )
+    if periodic_patch:
+        i0_buf, i1_buf = synbath_nlon, 2 * synbath_nlon - 1
+        lon_patch0 = synbath_lon_buf0 + 360.0
+    else:
+        lon_patch0 = synbath_lon_buf0 + i0_buf * synbath_res
 
     h_patch = read_lonbuffer_patch(topog, j0, j1, i0_buf, i1_buf, synbath_nlon)
     if h_patch is None:
         return None
 
-    lon_patch0 = synbath_lon_buf0 + i0_buf * synbath_res
     lat_patch0 = synbath_lat0 + j0 * synbath_res
-
-    # depth is synbath interpolated onto lon_x, lat_y.
-    # NB: depth is nan at points on land or beyond the northern (or southern) edge of the synbath grid
-    depth = bilinear_interp(h_patch, lon_patch0, lat_patch0, synbath_res, lon_x, lat_y)
+    depth = bilinear_interp(
+        h_patch,
+        lon_patch0,
+        lat_patch0,
+        synbath_res,
+        lon_x,
+        lat_y,
+        periodic_lon=periodic_patch,
+    )
 
     return lon_x, lat_y, depth
 
