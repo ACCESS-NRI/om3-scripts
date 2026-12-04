@@ -24,6 +24,20 @@ from scripts_common import get_provenance_metadata
 METADATA_FILENAME = "metadata.yaml"
 UUID_FIELD = "experiment_uuid"
 ARCHIVE_PATH = "archive"
+CONFIG_FILENAME = "config.yaml"
+
+
+def payu_catalog_enabled():
+    """
+    Return True if payu's own catalog step is enabled in config.yaml, in which case
+    payu builds the datastore itself (payu >= 1.4.0) and this script isn't needed.
+    """
+    config_filename = Path(CONFIG_FILENAME)
+    if not config_filename.exists():
+        return False
+    config = YAML().load(config_filename) or {}
+    catalog = config.get("catalog") or {}
+    return bool(catalog.get("enable", False))
 
 
 def description():
@@ -51,8 +65,12 @@ def description():
 
 if __name__ == "__main__":
 
-    print("LOG: Building intake-esm datastore")
+    if not payu_catalog_enabled():
 
-    use_datastore(
-        experiment_dir=ARCHIVE_PATH, description=description(), builder=AccessOm3Builder
-    )
+        print("LOG: Building intake-esm datastore")
+
+        use_datastore(
+            experiment_dir=ARCHIVE_PATH,
+            description=description(),
+            builder=AccessOm3Builder,
+        )
