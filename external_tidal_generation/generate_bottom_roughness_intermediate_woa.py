@@ -148,6 +148,26 @@ def coriolis_f(lat: xr.DataArray) -> xr.DataArray:
     return 2 * Omega * np.sin(np.deg2rad(lat))
 
 
+def woa_buoyancy_frequency(
+    salinity: xr.DataArray, temperature: xr.DataArray
+) -> np.ndarray:
+    """
+    Compute TEOS-10 N^2 from WOA profiles ordered as (depth, lat, lon).
+    """
+    salinity, temperature = xr.align(salinity, temperature, join="exact")
+    lon = temperature.lon.values[None, None, :]
+    lat = temperature.lat.values[None, :, None]
+    pressure = gsw.p_from_z(-temperature.depth.values[:, None, None], lat)
+    absolute_salinity = gsw.SA_from_SP(salinity.values, pressure, lon, lat)
+    conservative_temperature = gsw.CT_from_t(
+        absolute_salinity, temperature.values, pressure
+    )
+    n2, _ = gsw.Nsquared(
+        absolute_salinity, conservative_temperature, pressure, lat, axis=0
+    )
+    return n2
+
+
 def compute_lambda(
     N2: xr.DataArray,
     lat: xr.DataArray,
@@ -215,6 +235,7 @@ def bilinear_interp(
     dres: float,
     lon_x: np.ndarray,
     lat_y: np.ndarray,
+    periodic_lon: bool = False,
 ) -> np.ndarray:
     """
     Bilinear interpolation on regular grid - if any corner is NaN -> output NaN.
@@ -226,15 +247,20 @@ def bilinear_interp(
 
     It returns the interpolated values with the same shape as lon_x/lat_y.
     Points outside the field bounds or with any nan corners will be set to nan.
+    Set periodic_lon for a full-period longitude grid without a duplicate endpoint.
     """
     ny, nx = field.shape
 
     ix = (lon_x - lon0) / dres
     iy = (lat_y - lat0) / dres
+    if periodic_lon:
+        ix = ix % nx
+        # A point just west of the first column can round to nx after wrapping.
+        ix = np.where(ix == nx, 0.0, ix)
 
     ix0 = np.floor(ix).astype(np.int64)
     iy0 = np.floor(iy).astype(np.int64)
-    ix1 = ix0 + 1
+    ix1 = (ix0 + 1) % nx if periodic_lon else ix0 + 1
     iy1 = iy0 + 1
 
     inside = (ix0 >= 0) & (ix1 < nx) & (iy0 >= 0) & (iy1 < ny)
@@ -554,6 +580,10 @@ def compute_mean_depth_and_var_points(
     # Now broadcast mean_depth to all ranks
     mean_depth = comm.bcast(mean_depth, root=0)
 
+    lon0 = lon_np[0]
+    dlon = lon_np[1] - lon0
+    periodic_mean_depth = np.isclose(lon_np[-1] - lon0 + dlon, 360.0, rtol=0, atol=1e-6)
+
     # Now for depth variance
     local_idx_var_depth = np.empty(n_local, dtype=np.int64)
     local_val_var_depth = np.empty(n_local, dtype=np.float64)
@@ -588,19 +618,17 @@ def compute_mean_depth_and_var_points(
 
         lon_x, lat_y, depth = sample
 
-        # Interpolate mean_depth to polar points
-        lon_x_wrapped = lon_x.copy()
-        base_min = lon_np[0]
-        lon_x_wrapped = (lon_x_wrapped - base_min) % 360 + base_min
-
-        # Then bilinear on mean_depth
+        # Keep the WOA longitude convention and wrap the interpolation stencil
+        # across the first and last columns on a global grid.
+        lon_x_wrapped = (lon_x - lon0) % 360 + lon0
         depth_m = bilinear_interp(
             mean_depth,
-            lon_np[0],
+            lon0,
             lat_np[0],
-            lon_np[1] - lon_np[0],
+            dlon,
             lon_x_wrapped,
             lat_y,
+            periodic_lon=periodic_mean_depth,
         )
 
         depth_m_neg = -depth_m
@@ -710,24 +738,8 @@ def main():
         lat = temp_ds["lat"]
         depth = temp_ds["depth"]  # positive down, 1D(102)
 
-        # Build pressure p(depth, lat, lon); gsw uses z (positive up) so pass "-depth"
-        p2d = xr.DataArray(
-            gsw.p_from_z(-depth.values[:, None], lat.values[None, :]),
-            coords={"depth": depth, "lat": lat},
-            dims=("depth", "lat"),
-            name="pressure",
-        )
-        p3d = p2d.broadcast_like(sea_water_temp)
-
-        # Compute N^2
         print("Computing N^2...")
-        lat3 = lat.values[None, :, None]
-        N2, p_mid = gsw.Nsquared(
-            sea_water_salt,
-            sea_water_temp,
-            p3d,
-            lat3,
-        )
+        N2 = woa_buoyancy_frequency(sea_water_salt, sea_water_temp)
 
         depth_mid_values = 0.5 * (depth.values[:-1] + depth.values[1:])
         depth_mid = xr.DataArray(
