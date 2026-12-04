@@ -6,8 +6,10 @@
 # =========================================================================================
 
 import os
+from copy import copy
 import xesmf as xe
 import xarray as xr
+import esmpy  # import after xarray, otherwise netCDF output segfaults
 import argparse
 import numpy as np
 import regionmask
@@ -46,6 +48,24 @@ def _guess_latitude_name(ds):
         raise KeyError(
             "Cannot automatically determine the name of the latitude variable. Please pass --lat-name"
         )
+
+
+def mesh_area(mesh_filename):
+    """
+    Calculate area for each cell in a mesh.
+    per CMEPS we are using the internally calculated areas, not the mesh provided ones.
+    """
+
+    model_mesh = esmpy.Mesh(
+        filename=mesh_filename,
+        filetype=esmpy.FileFormat.ESMFMESH,
+    )
+
+    fld = esmpy.Field(model_mesh, meshloc=esmpy.MeshLoc.ELEMENT)
+
+    fld.get_area()
+
+    return copy(fld.data)
 
 
 class Regrid_Common:

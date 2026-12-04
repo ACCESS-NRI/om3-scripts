@@ -30,11 +30,9 @@
 # =========================================================================================
 
 import xarray as xr
-import esmpy
 from sklearn.neighbors import BallTree
 from scipy.ndimage import binary_dilation
 import numpy as np
-from copy import copy
 
 from pathlib import Path
 import sys
@@ -42,6 +40,7 @@ import sys
 path_root = Path(__file__).parents[1]
 sys.path.append(str(path_root))
 from scripts_common import get_provenance_metadata
+from regrid_common import mesh_area
 
 # these lat, lon pairs represent where high volumes on runoff enter the ocean
 # they represent where maximum flow in JRA55do > 0.15 kg/m^2/s, plus rivers whose mouths are
@@ -93,24 +92,6 @@ def angle_diff(a, b):
     """Smallest absolute difference between two angles (radians)"""
     d = np.abs(a - b) % (2 * np.pi)
     return np.minimum(d, 2 * np.pi - d)
-
-
-def mesh_area(mesh_filename):
-    """
-    Calculate area for each cell in a mesh.
-    per CMEPS we are using the internally calculated areas, not the mesh provided ones.
-    """
-
-    model_mesh = esmpy.Mesh(
-        filename=mesh_filename,
-        filetype=esmpy.FileFormat.ESMFMESH,
-    )
-
-    fld = esmpy.Field(model_mesh, meshloc=esmpy.MeshLoc.ELEMENT)
-
-    fld.get_area()
-
-    return copy(fld.data)
 
 
 class Rof_Remapping_Weights:
