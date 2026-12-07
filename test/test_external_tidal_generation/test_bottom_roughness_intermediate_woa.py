@@ -57,8 +57,17 @@ def test_synbath_sampling_at_southern_edge():
     topo = xr.DataArray(field, dims=("lat", "lon"))
 
     sample_lon, sample_lat, depth = woa.sample_synbath_polar_depth(
-        0.0, -88.75, 1.0, woa.PolarWeights.build(3, 8), 1.0, 1.0,
-        topo, lon[0] - 360.0, lat[0], 1.0, lon.size,
+        0.0,
+        -88.75,
+        1.0,
+        woa.PolarWeights.build(3, 8),
+        1.0,
+        1.0,
+        topo,
+        lon[0] - 360.0,
+        lat[0],
+        1.0,
+        lon.size,
     )
     expected = np.where(
         sample_lat >= lat[0],
@@ -75,8 +84,17 @@ def test_synbath_sampling_beyond_three_longitude_copies():
     topo = xr.DataArray(np.tile(column, (lat.size, 1)), dims=("lat", "lon"))
 
     sample_lon, _, depth = woa.sample_synbath_polar_depth(
-        0.0, 0.0, 1.0, woa.PolarWeights.build(3, 12), 800.0, 1.0,
-        topo, lon[0] - 360.0, lat[0], 1.0, lon.size,
+        0.0,
+        0.0,
+        1.0,
+        woa.PolarWeights.build(3, 12),
+        800.0,
+        1.0,
+        topo,
+        lon[0] - 360.0,
+        lat[0],
+        1.0,
+        lon.size,
     )
     assert sample_lon.min() == -800.0 and sample_lon.max() == 800.0
     expected = np.interp(sample_lon.ravel(), lon, column, period=360.0)
