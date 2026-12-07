@@ -241,10 +241,11 @@ def main():
     parser.add_argument(
         "--gl-coastal-fraction",
         type=float,
-        default=0.0,
+        default=0.5,
         help=(
             "Fraction of the Greenland pattern to keep at the coast, at the locations "
-            "in the JRA55-do licalvf forcing. The rest is spread with the iceberg melt climatology."
+            "in the JRA55-do licalvf forcing. The rest is spread with the iceberg melt climatology. "
+            "Default 0.5. Set to 0 to spread all of the Greenland pattern."
         ),
     )
 
