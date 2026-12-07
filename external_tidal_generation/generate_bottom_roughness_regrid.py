@@ -61,7 +61,8 @@ def fill_missing_data_laplace(
     field: np.ndarray, mask: np.ndarray, periodic_lon_laplace: bool = True
 ) -> np.ndarray:
     """
-    Fill nans smoothly by solving a discrete Laplace problem over the wet domain.
+    Fill NaNs by solving a discrete Laplace problem over the wet domain.
+    Missing components with no finite boundary values remain NaN.
 
     This is adapted from:
     https://github.com/ACCESS-NRI/om3-scripts/blob/53c807d/chlorophyll/chl_climatology_and_fill.py,
@@ -77,14 +78,10 @@ def fill_missing_data_laplace(
     For regional configurations, set periodic_lon_laplace=False is not implemented yet.
     """
     nj, ni = field.shape
-    # Find the missing points to fill (nan in field but mask > 0)
+    work = np.where(mask > 0, field, np.nan)
     missing_mask = np.isnan(field) & (mask > 0)
     if not np.any(missing_mask):
-        # no missing data to fill but also guarantee nans on dry cells
-        return np.where(mask > 0, field, np.nan)
-
-    # change nan to 0 for the sparse matrix construction
-    work = np.where(np.isnan(field), 0.0, field)
+        return work
     missing_j, missing_i = np.where(missing_mask)
     n_missing = missing_j.size
     ind = np.full((nj, ni), -1, dtype=np.int64)
@@ -94,6 +91,7 @@ def fill_missing_data_laplace(
     A = sp.lil_matrix((n_missing, n_missing))
     b = np.zeros(n_missing)
     ld = np.zeros(n_missing)
+    touches_data = np.zeros(n_missing, dtype=bool)
 
     def _process_neighbour(n: int, jn: int, in_: int) -> None:
         """Process neighbour at (jn, in_) for row n."""
@@ -104,9 +102,11 @@ def fill_missing_data_laplace(
         idx = ind[jn, in_]
 
         if idx >= 0:
-            A[n, idx] = 1
+            A[n, idx] += 1
         else:
-            b[n] -= work[jn, in_]
+            boundary_value = work[jn, in_]
+            b[n] -= boundary_value
+            touches_data[n] |= np.isfinite(boundary_value)
 
     for n in range(n_missing):
         j = missing_j[n]
@@ -129,11 +129,15 @@ def fill_missing_data_laplace(
         if j < nj - 1:
             _process_neighbour(n, j + 1, i)  # north
 
-    stabilizer = 1e-14  # prevent singular matrix
-    A[np.arange(n_missing), np.arange(n_missing)] = ld - stabilizer
-    x = spla.spsolve(A.tocsr(), b)
-    work[missing_j, missing_i] = x
-    work = np.where(mask > 0, work, np.nan)
+    # The missing-to-missing entries form the connectivity graph. Only
+    # components with known boundary values have a unique solution.
+    A = A.tocsr()
+    _, labels = sp.csgraph.connected_components(A, directed=False)
+    supported = np.isin(labels, labels[touches_data])
+    if np.any(supported):
+        A.setdiag(A.diagonal() + ld)
+        x = spla.spsolve(A[supported][:, supported], b[supported])
+        work[missing_j[supported], missing_i[supported]] = x
     return work
 
 
@@ -273,6 +277,20 @@ def regrid_depth_var_to_mom6(
         periodic_lon_laplace=periodic_lon_laplace,
     )
 
+    wet = np.asarray(mom6_mask) > 0
+    missing_required = needed_woa_source_cells & ~np.isfinite(depth_var_filled_np)
+    if np.any(missing_required):
+        weights = regridder.weights.data.tocsr()[:, missing_required.ravel()]
+        weights.eliminate_zeros()
+        affected = wet.ravel() & (np.diff(weights.indptr) > 0)
+        j, i = np.argwhere(missing_required)[0]
+        raise ValueError(
+            f"{np.count_nonzero(missing_required)} required WOA source cells have no "
+            f"finite h2 after Laplace filling ({np.count_nonzero(affected)} wet MOM6 "
+            f"targets affected). First missing source "
+            f"lon={source_lon.values[i]:.6f}, lat={source_lat.values[j]:.6f}."
+        )
+
     # A stored zero weight can still multiply its source value. Use a
     # finite placeholder where no wet target uses the source.
     depth_var_filled = xr.DataArray(
@@ -286,7 +304,6 @@ def regrid_depth_var_to_mom6(
 
     # Check for non-finite or negative h2 in wet MOM6 cells.
     h2 = target_ds["h2"].values
-    wet = np.asarray(mom6_mask) > 0
 
     bad_cells = wet & (~np.isfinite(h2) | (h2 < 0))
     n_bad = np.count_nonzero(bad_cells)
