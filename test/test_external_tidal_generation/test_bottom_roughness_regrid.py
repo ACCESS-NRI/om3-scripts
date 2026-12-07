@@ -25,6 +25,21 @@ def test_laplace_leaves_unanchored_components_missing():
     assert np.isnan(result[~wet]).all()
 
 
+def test_laplace_unanchored_component_does_not_change_anchored_values():
+    values = np.full((4, 8), np.nan)
+    wet = np.zeros(values.shape, dtype=bool)
+    wet[1, :4] = True
+    values[1, 0], values[1, 3] = 0.3, 5.0
+    alone = roughness.fill_missing_data_laplace(values, wet)
+
+    wet[2, 5:7] = True  # separate component with no known value
+    both = roughness.fill_missing_data_laplace(values, wet)
+
+    assert np.array_equal(both[1], alone[1], equal_nan=True)
+    assert both[1, 1:3] == pytest.approx([0.3 + 4.7 / 3, 0.3 + 9.4 / 3])
+    assert np.isnan(both[2, 5:7]).all()
+
+
 @pytest.fixture
 def one_wet_target(monkeypatch):
     x, y = np.meshgrid([-1.0, 0.0, 1.0], [-1.0, 0.0, 1.0])

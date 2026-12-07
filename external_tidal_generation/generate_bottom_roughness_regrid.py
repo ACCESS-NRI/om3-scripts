@@ -50,6 +50,7 @@ import xesmf as xe
 
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
+from scipy.sparse.csgraph import connected_components
 
 path_root = Path(__file__).parents[1]
 sys.path.append(str(path_root))
@@ -129,13 +130,17 @@ def fill_missing_data_laplace(
         if j < nj - 1:
             _process_neighbour(n, j + 1, i)  # north
 
+    # Keep the original stabiliser: anchored components then match the
+    # previous solver bitwise. Without it they differ by ~1e-12 relative.
+    stabilizer = 1e-14
+    A[np.arange(n_missing), np.arange(n_missing)] = ld - stabilizer
+    A = A.tocsr()
+
     # The missing-to-missing entries form the connectivity graph. Only
     # components with known boundary values have a unique solution.
-    A = A.tocsr()
-    _, labels = sp.csgraph.connected_components(A, directed=False)
+    _, labels = connected_components(A, directed=False)
     supported = np.isin(labels, labels[touches_data])
     if np.any(supported):
-        A.setdiag(A.diagonal() + ld)
         x = spla.spsolve(A[supported][:, supported], b[supported])
         work[missing_j[supported], missing_i[supported]] = x
     return work
