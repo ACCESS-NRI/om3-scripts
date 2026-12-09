@@ -3,14 +3,16 @@
 
 # =========================================================================================
 # Generate a spreading pattern to spread iceberge runoff fluxes, based on regridding
-# the Mankoff 2025 spreading climatology dataset and moving any results on land to the nearest ocean cell
+# the Mankoff 2025 spreading climatology dataset and moving any results on land to the nearest ocean cell.
+# A fraction of the Greenland pattern is kept at the coast, to represent icebergs which melt within fjords.
 #
 # To run:
-#   python generate_rofi_pattern.py --hgrid-filename=<path-to-supergrid-file>
-# --output-filename=<path-to-output-file> --topog-file=<path-to-bathymetry-file>
+#   python generate_rofi_pattern.py --mesh-filename=<path-to-ocean-ESMF-mesh>
+# --nx=<number-of-cells-in-x> --ny=<number-of-cells-in-y>
+# --output-filename=<path-to-output-file> [--gl-coastal-fraction=0.5]
 #
-# This script currently supports using the hgrid file and topog file in MOM6 formats
-# for the ocean grid and mask
+# The ocean mesh provides the cell centres, land/sea mask and cell areas, so they are
+# consistent with CMEPS.
 #
 # The run command and full github url of the current version of this script is added to the
 # metadata of the generated weights file. This is to uniquely identify the script and inputs used
@@ -22,17 +24,19 @@
 #   Anton Steketee <anton.steketee@anu.edu.au>
 #
 # Dependencies:
-#   xesmf, xarray and sklearn
+#   esmpy, xesmf, xarray and sklearn
 # =========================================================================================
 
 
+import argparse
 import os
 import sys
 from copy import copy
 from sklearn.neighbors import BallTree
 from scipy.ndimage import uniform_filter
-from xesmf.util import cell_area
+import xesmf as xe
 import xarray as xr
+import esmpy
 import numpy as np
 
 from pathlib import Path
@@ -40,9 +44,8 @@ from pathlib import Path
 path_root = Path(__file__).parents[1]
 sys.path.append(str(path_root))
 
-from regrid_common import Regrid_Common
+from regrid_common import mesh_area
 from scripts_common import get_provenance_metadata
-from mesh_generation.generate_mesh import mom6_mask_detection
 
 # in a climatology, with 365 day calendar, whats the day of the middle of each month
 DAY_IN_MONTH = [15.5, 45, 74.5, 105, 135.5, 166, 196.5, 227.5, 258, 288.5, 319, 349.5]
@@ -50,6 +53,10 @@ DAY_IN_MONTH = [15.5, 45, 74.5, 105, 135.5, 166, 196.5, 227.5, 258, 288.5, 319, 
 # source data to regrid
 AQ_MELT_PATTERN = "/g/data/av17/access-nri/OM3/Mankoff_2025_V11/AQ_iceberg_melt.nc"
 GL_MELT_PATTERN = "/g/data/av17/access-nri/OM3/Mankoff_2025_V11/GL_iceberg_melt.nc"
+
+# The JRA data is used for the part of the Greenland pattern kept at the coast
+COASTAL_MELT = "/g/data/vk83/configurations/inputs/JRA-55/RYF/v1-6/2026.04.15/RYF.licalvf.1990_1991.nc"
+COASTAL_MELT_MESH = "/g/data/vk83/configurations/inputs/access-om3/share/meshes/share/2026.01.21/JRA55do-drof-ESMFmesh.nc"
 
 # attributes to copy from source data
 ATTRS = [
@@ -59,157 +66,237 @@ ATTRS = [
 ]
 
 
-def move_runoff_on_land(grid_dest_in, mask, forcing_regrid_glob):
+def open_mesh(mesh_filename):
+    """Open an ESMF mesh file, and add the cell areas (as calculated by ESMF/CMEPS)"""
+
+    mesh = xr.open_dataset(mesh_filename)
+    mesh["area"] = ("elementCount", mesh_area(mesh_filename))
+
+    return mesh
+
+
+def conservative_regrid(src_mesh_filename, dst_mesh_filename, flux):
     """
-    For a provided grid, land mask, and DataArray, move any data which is on land
-    into ocean, usign a nearest neighbour algorithm
+    Conservatively regrid a flux from the source mesh to the destination mesh, ignoring any masks.
     """
 
-    grid_dest = grid_dest_in.copy()
-    grid_dest["mask"] = xr.DataArray(mask, dims=["ny", "nx"])
-
-    nx = len(grid_dest.nx)
-    ny = len(grid_dest.ny)
-
-    # convert destination grid into 1d (lat, lon)
-    # source cells are all grid cells, target cells are ocean cells only
-    grid_dest["i"] = xr.DataArray(
-        np.arange(0, ny * nx).reshape(ny, nx), dims=["ny", "nx"]
+    # meshes are read without their masks
+    src_field = esmpy.Field(
+        esmpy.Mesh(filename=src_mesh_filename, filetype=esmpy.FileFormat.ESMFMESH),
+        meshloc=esmpy.MeshLoc.ELEMENT,
     )
-    grid_stacked = grid_dest[["lat", "lon", "i"]].stack(points=["ny", "nx"])
-    source_cells = list(zip(grid_stacked["lat"].values, grid_stacked["lon"].values))
-    source_cells_rad = np.deg2rad(source_cells)
-
-    mask_stacked = grid_stacked.where(
-        grid_dest["mask"].stack(points=["ny", "nx"]), drop=True
+    dst_field = esmpy.Field(
+        esmpy.Mesh(filename=dst_mesh_filename, filetype=esmpy.FileFormat.ESMFMESH),
+        meshloc=esmpy.MeshLoc.ELEMENT,
     )
-    target_cells = list(zip(mask_stacked["lat"].values, mask_stacked["lon"].values))
-    target_cells_rad = np.deg2rad(target_cells)
+
+    regrid = esmpy.Regrid(
+        src_field,
+        dst_field,
+        regrid_method=esmpy.RegridMethod.CONSERVE,
+        norm_type=esmpy.NormType.DSTAREA,
+        unmapped_action=esmpy.UnmappedAction.IGNORE,
+    )
+
+    out = []
+    for month in flux.transpose("time", "elementCount"):
+        src_field.data[...] = month.values
+        dst_field.data[...] = 0
+        regrid(src_field, dst_field)
+        out.append(dst_field.data.copy())
+
+    return xr.DataArray(np.stack(out), dims=["time", "elementCount"])
+
+
+def move_runoff_on_land(ocn_mesh, flux):
+    """
+    For a flux on the ocean mesh, move any data which is on
+    land into the ocean, using a nearest neighbour algorithm
+    """
+
+    # source cells are land cells with runoff (in any month), target cells are ocean cells only
+    # Haversine distances expect lat first, lon second, so index coordDim backwards
+    cells_rad = np.deg2rad(ocn_mesh.centerCoords.isel(coordDim=[1, 0]))
+    # find land cells with runoff
+    land_runoff_i = ocn_mesh.elementCount.where(
+        (ocn_mesh.elementMask == 0) & (flux != 0).any("time"), other=0, drop=True
+    )
+    ocean_i = ocn_mesh.elementCount.where(ocn_mesh.elementMask == 1, other=0, drop=True)
+    source_cells_rad = cells_rad.isel(elementCount=land_runoff_i)
+    target_cells_rad = cells_rad.isel(elementCount=ocean_i)
 
     # create a BallTree (nearest neighbour) and query for all source cells
     mask_tree = BallTree(target_cells_rad, metric="haversine")
     ii = mask_tree.query(source_cells_rad, return_distance=False)
-    # ii is index in target_cells, convert to grid index
-    new_index = mask_stacked.i.values[ii[:, 0]].astype(np.int64)
+    # ii is index in target_cells, convert to mesh index
+    new_index = ocean_i.values[ii[:, 0]]
 
-    # adjustment for fraction of old_area/new_area, use esmf grid areas for consistency with CMEPS
-    area = cell_area(grid_dest)
-    area_1d = area.values.flatten()
-    area_frac = area_1d / area_1d[new_index]
+    # adjustment for fraction of old_area/new_area, use esmf mesh areas for consistency with CMEPS
+    area_1d = ocn_mesh.area.values
+    area_frac = area_1d[land_runoff_i] / area_1d[new_index]
 
-    # convert regrid result into 1d, move to nearest neighbour where needed
-    weights = np.reshape(forcing_regrid_glob.values, (12, nx * ny))
+    # move to nearest neighbour where needed
+    weights = flux.transpose("time", "elementCount").values
     weights_adj = copy(weights)
-    for i, new_i in enumerate(new_index):
-        if i != new_i:
-            weights_adj[:, i] = 0
-            weights_adj[:, new_i] += weights[:, i] * area_frac[i]
+    for k, (i, new_i) in enumerate(zip(land_runoff_i.values, new_index)):
+        weights_adj[:, i] = 0
+        weights_adj[:, new_i] += weights[:, i] * area_frac[k]
 
-    # new output
-    weights_da = xr.DataArray(
-        np.reshape(weights_adj, (12, ny, nx)), dims=["time", "rof_ny", "rof_nx"]
+    return xr.DataArray(weights_adj, dims=["time", "elementCount"])
+
+
+def add_coastal_component(ocn_mesh, spread, coastal, fraction):
+    """
+    blend a 12 month iceberg melt pattern with a 12 month coastal pattern
+    fraction is the fraction of the coastal pattern to keep at the coast, and the rest is spread with the iceberg melt.
+    """
+
+    if not 0 <= fraction <= 1:
+        raise ValueError(f"coastal fraction must be between 0 and 1, got {fraction}")
+
+    spread_total = (spread * ocn_mesh.area).sum("elementCount")
+    coastal_norm = coastal / (coastal * ocn_mesh.area).sum("elementCount")
+
+    return (1 - fraction) * spread + fraction * spread_total * coastal_norm
+
+
+def regrid_melt_pattern(melt_pattern, ocn_mesh):
+    """
+    Combine the Mankoff melt pattern for all regions, smooth it, and regrid it onto the
+    cell centres of ocn_mesh. Returns the regridded pattern (time, elementCount) and the
+    source dataset attributes.
+    """
+
+    forcing_src = xr.open_dataset(melt_pattern)
+    attrs = forcing_src.attrs
+
+    # combine forcing for all regions
+    melt = forcing_src.melt.sum("region").rename(longitude="lon", latitude="lat")
+
+    # apply a spatial smoothing
+    melt = xr.apply_ufunc(
+        uniform_filter,
+        melt,
+        kwargs={
+            "size": (1, 3, 3),
+            "mode": ("nearest", "nearest", "wrap"),
+        },  # time, y, x
+    ).clip(min=0)
+
+    # Regrid to the mesh cell centres using bilinear interpolation with nearest
+    # neighbour extrapolation
+    # NOTE: This will not conserve global quantities
+    locstream = xr.Dataset(
+        coords={
+            "lon": ("elementCount", ocn_mesh.centerCoords[:, 0].values),
+            "lat": ("elementCount", ocn_mesh.centerCoords[:, 1].values),
+        }
     )
+    regridder = xe.Regridder(
+        melt.to_dataset(),
+        locstream,
+        method="bilinear",
+        extrap_method="nearest_s2d",
+        periodic=True,
+        locstream_out=True,
+    )
+    melt_regrid = regridder(melt).drop_vars(["lon", "lat"], errors="ignore")
+    melt_regrid = melt_regrid.rename({melt_regrid.dims[-1]: "elementCount"})
 
-    return weights_da
+    return melt_regrid, attrs
 
 
 def main():
 
-    regrid_aq = Regrid_Common()
-
-    regrid_aq.parser.description = (
-        "Interpolate Mankoff 2025 climatology of iceberg spreading to to a grid "
-        "specified by a provided MOM supergrid file and landmask from a MOM topog "
-        " file. For use in CMEPS."
+    parser = argparse.ArgumentParser(
+        description=(
+            "Interpolate Mankoff 2025 climatology of iceberg spreading onto the cells "
+            "of an ocean ESMF mesh. For use in CMEPS."
+        )
     )
-
-    regrid_aq.parser.add_argument(
-        "--topog-file",
+    parser.add_argument(
+        "--mesh-filename",
         type=str,
         required=True,
-        help="Path to the model topography file, which is used to generate the model mask.",
+        help="Path to the ocean ESMF mesh file, with a land/sea elementMask.",
     )
-    regrid_aq.parser.add_argument(
-        "--minimum-depth",
+    parser.add_argument(
+        "--nx",
+        type=int,
+        required=True,
+        help="Number of cells in the x direction of the ocean grid.",
+    )
+    parser.add_argument(
+        "--ny",
+        type=int,
+        required=True,
+        help="Number of cells in the y direction of the ocean grid.",
+    )
+    parser.add_argument(
+        "--output-filename",
+        type=str,
+        required=True,
+        help="The path to the file to be outputted.",
+    )
+    parser.add_argument(
+        "--gl-coastal-fraction",
         type=float,
-        default=0,
+        default=0.5,
         help=(
-            "MINIMUM_DEPTH in metres. When a topography file is "
-            "provided, any grid cell with depth <= MINIMUM_DEPTH is treated as land "
-            "unless --masking-depth is also supplied."
+            "Fraction of the Greenland pattern to keep at the coast, at the locations "
+            "in the JRA55-do licalvf forcing. The rest is spread with the iceberg melt climatology. "
+            "Default 0.5. Set to 0 to spread all of the Greenland pattern."
         ),
     )
-    regrid_aq.parser.add_argument(
-        "--masking-depth",
-        type=float,
-        default=None,
-        help=(
-            "MASKING_DEPTH in metres. If set, cells with depth <= MASKING_DEPTH "
-            "become land, while cells with MASKING_DEPTH < depth < MINIMUM_DEPTH remain wet "
-            "but their depth will be raised to MINIMUM_DEPTH at runtime.  "
-            "If omitted, MINIMUM_DEPTH alone controls the land-sea mask."
-        ),
-    )
 
-    regrid_aq.parse_cli()
+    args = parser.parse_args()
+    mesh_filename = os.path.abspath(args.mesh_filename)
+    output_filename = os.path.abspath(args.output_filename)
+    gl_coastal_fraction = args.gl_coastal_fraction
 
-    #  We need one regrid instance for each hemisphere:
-    regrid_gl = copy(regrid_aq)
-    regrid_aq.forcing_filename = AQ_MELT_PATTERN
-    regrid_gl.forcing_filename = GL_MELT_PATTERN
+    ocn_mesh = open_mesh(mesh_filename)
+    if ocn_mesh.sizes["elementCount"] != args.ny * args.nx:
+        raise RuntimeError("ny * nx does not equal number of elements in mesh file")
 
-    # stash some metadata for later and then regrid each hemsiphere
+    # regrid each hemsiphere, and stash some metadata for later
     global_attrs = {}
-    for regrid in [regrid_aq, regrid_gl]:
-        regrid.open_datasets()
+    melt = {}
+    for hemi, melt_pattern in [("aq", AQ_MELT_PATTERN), ("gl", GL_MELT_PATTERN)]:
+        melt[hemi], attrs = regrid_melt_pattern(melt_pattern, ocn_mesh)
         for k in ATTRS:
-            val = regrid.forcing_src.attrs.get(k)
+            val = attrs.get(k)
             if val is not None:
                 if k in global_attrs:
                     global_attrs[k] += f"\n{val}"
                 else:
                     global_attrs[k] = val
 
-        global_attrs["Mankoff_doi"] = regrid.forcing_src.attrs["DOI"]
+        global_attrs["Mankoff_doi"] = attrs["DOI"]
 
-        # combine forcing for all regions
-        regrid.forcing_src = regrid.forcing_src.drop_vars(
-            ["region_map", "region_map_expanded"]
-        ).sum("region")[["melt"]]
+    # keep part of the greenland pattern at the coast
+    if gl_coastal_fraction > 0:
+        # monthly melt along the mesh elementCount, northern hemisphere only
+        melt_mesh = xr.open_dataset(COASTAL_MELT_MESH)
+        coastal_melt = (
+            xr.open_dataset(COASTAL_MELT).licalvf.groupby("time.month").mean()
+        )
+        coastal_melt = xr.DataArray(
+            coastal_melt.values.reshape(12, -1), dims=("time", "elementCount")
+        ).fillna(0)
+        coastal_melt = coastal_melt.where(melt_mesh.centerCoords[:, 1] > 0, other=0)
 
-        # apply a spatial smoothing
-        regrid.forcing_src = regrid.forcing_src.map(
-            lambda da: xr.apply_ufunc(
-                uniform_filter,
-                da,
-                kwargs={
-                    "size": (1, 3, 3),
-                    "mode": ("nearest", "nearest", "wrap"),
-                },  # time, y, x
-                dask="parallelized",
-                output_dtypes=[da.dtype],
-            ).clip(min=0)
+        coastal = conservative_regrid(COASTAL_MELT_MESH, mesh_filename, coastal_melt)
+        coastal = move_runoff_on_land(ocn_mesh, coastal)
+        melt["gl"] = add_coastal_component(
+            ocn_mesh, melt["gl"], coastal, gl_coastal_fraction
         )
 
-        regrid.regrid_forcing()
+    # combine two regridding results, and move any runoff on land cells into the ocean
+    pattern = move_runoff_on_land(ocn_mesh, melt["aq"] + melt["gl"])
 
-    # combine two regridding results
-    regrid = regrid_aq
-    forcing_regrid_glob = regrid_aq.forcing_regrid + regrid_gl.forcing_regrid
-
-    # find the ocean mask using the bathymetry
-    topo = xr.open_dataset(regrid.args.topog_file)
-    mask = mom6_mask_detection(
-        topo,
-        minimum_depth=regrid.args.minimum_depth,
-        masking_depth=regrid.args.masking_depth,
+    weights_da = xr.DataArray(
+        pattern.values.reshape(12, args.ny, args.nx), dims=["time", "rof_ny", "rof_nx"]
     )
-
-    # After doing the regridding, map any runoff on land cells into the ocean
-    weights_da = move_runoff_on_land(
-        regrid.grid_dest, mask, forcing_regrid_glob["melt"]
-    )
-
     weights_ds = weights_da.to_dataset(name="pattern_Forr_rofi")
 
     # Set calendar
@@ -221,21 +308,17 @@ def main():
     }
 
     # Info about input data used
-    input_files = [
-        AQ_MELT_PATTERN,
-        GL_MELT_PATTERN,
-        regrid.hgrid_filename,
-        regrid.args.topog_file,
-    ]
-    if regrid.mask_filename:
-        input_files.append(regrid.mask_filename)
+    input_files = [AQ_MELT_PATTERN, GL_MELT_PATTERN, mesh_filename]
+    if gl_coastal_fraction > 0:
+        input_files += [COASTAL_MELT, COASTAL_MELT_MESH]
 
     global_attrs |= {
         "description": "Mankoff 2025 iceberg spreading climatology remapped onto an ACCESS-OM3 grid",
+        "gl_coastal_fraction": gl_coastal_fraction,
     }
     global_attrs |= get_provenance_metadata(
         input_files,
-        output_filename=regrid.output_filename,
+        output_filename=output_filename,
         licence="CC BY 4.0",
     )
 
@@ -251,7 +334,7 @@ def main():
         weights_ds[coord].encoding |= coord_encoding
 
     unlimited_dims = "time" if "time" in weights_ds.dims else None
-    weights_ds.to_netcdf(regrid.output_filename, unlimited_dims=unlimited_dims)
+    weights_ds.to_netcdf(output_filename, unlimited_dims=unlimited_dims)
 
 
 if __name__ == "__main__":
