@@ -137,6 +137,8 @@ path_root = Path(__file__).parents[1]
 sys.path.append(str(path_root))
 from scripts_common import get_provenance_metadata
 
+DEFAULT_MAX_LAMBDA1_M = 300_000.0
+
 
 def coriolis_f(lat: xr.DataArray) -> xr.DataArray:
     """
@@ -173,20 +175,27 @@ def compute_lambda(
     lat: xr.DataArray,
     depth: xr.DataArray,
     omega: float,
+    max_lambda1_m: float = DEFAULT_MAX_LAMBDA1_M,
 ) -> xr.DataArray:
-    """
-    Compute the vertical mode wavelength lambda1 for internal tides.
-    """
+    """Compute the capped mode-1 wavelength used as the sampling radius."""
     dz = xr.DataArray(
         np.diff(depth.values),
         dims=("depth_mid",),
         name="dz",
     )
     f = coriolis_f(lat)
-    H = xr.where(N2 > omega**2, 1, 0)
-    integrand = np.sqrt((N2 - omega**2) / np.abs(omega**2 - f**2) * H)
+    active_layers = N2 > omega**2
+    denominator = np.abs(omega**2 - f**2)
+    critical = denominator == 0
+    integrand = np.sqrt((N2 - omega**2) / denominator.where(~critical) * active_layers)
     npi_on_K = (integrand * dz).sum(dim="depth_mid", skipna=True)
-    lambda1 = 2 * npi_on_K
+    lambda1 = (2 * npi_on_K).clip(max=max_lambda1_m)
+
+    # At the singular latitude only columns with a contributing layer have
+    # a divergent wavelength. Empty and non-contributing columns stay zero.
+    lambda1 = lambda1.where(
+        ~(critical & active_layers.any(dim="depth_mid")), max_lambda1_m
+    )
     lambda1.name = "lambda1"
 
     return lambda1
@@ -734,12 +743,21 @@ def main():
         help="Tidal frequency in rad/s (default M2)",
     )
     parser.add_argument(
+        "--max_lambda1_km",
+        type=float,
+        default=DEFAULT_MAX_LAMBDA1_M / 1_000.0,
+        help="Maximum sampling radius in km (default 300).",
+    )
+    parser.add_argument(
         "--woa_intermediate_file",
         type=str,
         default=None,
         help="Intermediate output file including lambda1, mean_depth, depth_var on WOA grid.",
     )
     args = parser.parse_args()
+    max_lambda1_m = args.max_lambda1_km * 1_000.0
+    if not np.isfinite(max_lambda1_m) or max_lambda1_m <= 0:
+        parser.error("--max_lambda1_km must give a finite, positive radius.")
 
     comm = MPI.COMM_WORLD
     rank = comm.Get_rank()
@@ -785,7 +803,9 @@ def main():
         )
 
         print("computing lambda1")
-        da_lambda1 = compute_lambda(N2_da, lat, depth, args.omega)
+        da_lambda1 = compute_lambda(
+            N2_da, lat, depth, args.omega, max_lambda1_m=max_lambda1_m
+        )
 
         lon_np = lon.values
         lat_np = lat.values
@@ -837,7 +857,7 @@ def main():
                     dims=("lat", "lon"),
                     coords={"lat": lat_np, "lon": lon_np},
                     attrs={
-                        "long_name": "Mode-1 internal tide wavelength",
+                        "long_name": "Capped mode-1 internal tide wavelength used as sampling radius",
                         "units": "m",
                     },
                 ),
@@ -865,6 +885,7 @@ def main():
                 "ntheta": args.ntheta,
                 "earth_radius_m": args.earth_radius,
                 "omega_rad_s": args.omega,
+                "max_lambda1_m": max_lambda1_m,
             },
         )
 
