@@ -291,7 +291,7 @@ def regrid_depth_var_to_mom6(
 
     if n_bad:
         raise ValueError(
-            f"Regridding resulted in {n_bad} invalid h2 values " "in wet MOM6 cells."
+            f"Regridding resulted in {n_bad} invalid h2 values in wet MOM6 cells."
         )
 
     target_ds["h2"] = target_ds["h2"].where(target_ds["mask"] > 0, 0.0)
