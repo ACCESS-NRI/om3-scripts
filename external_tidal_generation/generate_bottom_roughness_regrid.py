@@ -273,8 +273,10 @@ def regrid_depth_var_to_mom6(
         periodic_lon_laplace=periodic_lon_laplace,
     )
 
+    # A stored zero weight can still multiply its source value. Use a
+    # finite placeholder where no wet target uses the source.
     depth_var_filled = xr.DataArray(
-        depth_var_filled_np,
+        np.where(needed_woa_source_cells, depth_var_filled_np, 0.0),
         dims=depth_var.dims,
         coords=depth_var.coords,
         attrs=depth_var.attrs,
@@ -282,7 +284,7 @@ def regrid_depth_var_to_mom6(
 
     target_ds["h2"] = regridder(depth_var_filled)
 
-    # check MOM wet should not be nan
+    # Check for non-finite or negative h2 in wet MOM6 cells.
     h2 = target_ds["h2"].values
     wet = np.asarray(mom6_mask) > 0
 
