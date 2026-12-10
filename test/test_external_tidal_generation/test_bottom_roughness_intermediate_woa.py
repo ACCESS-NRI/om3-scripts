@@ -30,6 +30,32 @@ def test_woa_buoyancy_frequency():
             np.testing.assert_allclose(result[:, j, i], expected, atol=0, rtol=1e-12)
 
 
+def test_compute_lambda_caps_near_and_at_critical_latitude():
+    lat = xr.DataArray([0.0, 45.0 - 1e-6, 45.0, 45.0 + 1e-6], dims="lat")
+    omega = woa.coriolis_f(lat).isel(lat=2).item()
+    depth = xr.DataArray([0.0, 1_000.0], dims="depth")
+    n2 = xr.DataArray(
+        np.broadcast_to([1e-6, omega**2, np.nan], (1, 4, 3)),
+        dims=("depth_mid", "lat", "lon"),
+    )
+    ordinary = 2_000.0 * np.sqrt((1e-6 - omega**2) / omega**2)
+
+    with np.errstate(divide="raise", invalid="raise"):
+        result = woa.compute_lambda(n2, lat, depth, omega)
+        lower_cap = woa.compute_lambda(n2, lat, depth, omega, max_lambda1_m=100_000.0)
+
+    np.testing.assert_array_equal(
+        result.values,
+        [
+            [ordinary, 0.0, 0.0],
+            [300_000.0, 0.0, 0.0],
+            [300_000.0, 0.0, 0.0],
+            [300_000.0, 0.0, 0.0],
+        ],
+    )
+    np.testing.assert_array_equal(lower_cap.values[1:, 0], [100_000.0] * 3)
+
+
 def test_periodic_mean_depth_seam():
     field = np.array([[10.0, 20.0, 30.0, 50.0], [14.0, 24.0, 34.0, 54.0]])
     lon = np.array([-540.0, -180.0, 180.0, 540.0, 0.0])
