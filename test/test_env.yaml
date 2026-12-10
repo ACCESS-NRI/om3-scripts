@@ -6,6 +6,8 @@ channels:
 dependencies:
   - esmpy
   - xesmf
+  - gsw<3.6.21  # Newer GSW releases require NumPy 2.
+  - mpi4py
   - python>3.10
   - pip
   - pip:
