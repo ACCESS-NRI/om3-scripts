@@ -148,19 +148,22 @@ def compute_needed_woa_source_cells(regridder, mom6_mask, source_shape):
     # target_flat = W source_flat
     W = regridder.weights.data.tocsr()
 
-    target_flat = mom6_mask.ravel()
+    wet_target = np.flatnonzero(np.asarray(mom6_mask).ravel() > 0)
+    W_wet = W[wet_target].copy()
+    W_wet.eliminate_zeros()
 
-    wet_target = np.where(target_flat)
+    n_unmapped = np.count_nonzero(np.diff(W_wet.indptr) == 0)
 
-    W_wet = W[wet_target]  # keep only rows corresponding to wet target cells
+    if n_unmapped:
+        raise ValueError(f"{n_unmapped} wet MOM6 cells have no regridding weights.")
 
-    needed_source_indices = np.unique(W_wet.indices)
+    if not np.all(np.isfinite(W_wet.data)):
+        raise ValueError("Invalid regridding weights over wet MOM6 cells.")
 
-    needed_mask = np.zeros(source_shape[0] * source_shape[1], dtype=bool)
-    needed_mask[needed_source_indices] = True
+    needed_mask = np.zeros(np.prod(source_shape), dtype=bool)
+    needed_mask[W_wet.indices] = True
 
-    needed_mask = needed_mask.reshape(source_shape)
-    return needed_mask
+    return needed_mask.reshape(source_shape)
 
 
 def src_1d_corners(coord: xr.DataArray, name: str) -> xr.DataArray:
@@ -185,7 +188,6 @@ def build_source_ds(
     lat_b2d, lon_b2d = xr.broadcast(lat_b_1d, lon_b_1d)
 
     source_ds = xr.Dataset(
-        data_vars={"mask": (("lat", "lon"), depth_var.values)},
         coords={
             "lon": lon,
             "lat": lat,
@@ -271,8 +273,10 @@ def regrid_depth_var_to_mom6(
         periodic_lon_laplace=periodic_lon_laplace,
     )
 
+    # A stored zero weight can still multiply its source value. Use a
+    # finite placeholder where no wet target uses the source.
     depth_var_filled = xr.DataArray(
-        depth_var_filled_np,
+        np.where(needed_woa_source_cells, depth_var_filled_np, 0.0),
         dims=depth_var.dims,
         coords=depth_var.coords,
         attrs=depth_var.attrs,
@@ -280,17 +284,19 @@ def regrid_depth_var_to_mom6(
 
     target_ds["h2"] = regridder(depth_var_filled)
 
-    # check MOM wet should not be nan
-    bad_cells = np.isnan(target_ds["h2"].values) & (mom6_mask > 0)
-    n_bad = np.sum(bad_cells)
-    if n_bad > 0:
+    # Check for non-finite or negative h2 in wet MOM6 cells.
+    h2 = target_ds["h2"].values
+    wet = np.asarray(mom6_mask) > 0
+
+    bad_cells = wet & (~np.isfinite(h2) | (h2 < 0))
+    n_bad = np.count_nonzero(bad_cells)
+
+    if n_bad:
         raise ValueError(
-            f"Regridding resulted in {n_bad} NaN values in wet MOM cells."
-            f"Check source data coverage and regridding method."
+            f"Regridding resulted in {n_bad} invalid h2 values in wet MOM6 cells."
         )
 
-    # MOM does not like nans input, so fill any remaining nans (e.g. in dry cells) with 0.0
-    target_ds["h2"] = target_ds["h2"].fillna(0.0)
+    target_ds["h2"] = target_ds["h2"].where(target_ds["mask"] > 0, 0.0)
 
     # tidy up vars
     target_ds = target_ds.drop_vars(["lon_b", "lat_b", "mask"])
