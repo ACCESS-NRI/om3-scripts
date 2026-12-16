@@ -154,7 +154,7 @@ def regrid_depth_var_to_mom6(
     periodic_lon_laplace: bool = True,
     omega_rad_s: float | None = None,
 ) -> xr.Dataset:
-    """Regrid WOA depth variance onto MOM6 and apply the tidal latitude limit.
+    """Regrid depth variance (on regular WOA lon/lat grid) onto MOM6 and apply the tidal latitude limit.
 
     A known tidal frequency sets the poleward cutoff on MOM6 tracer centres.
     Older intermediates without frequency metadata retain their behaviour.
