@@ -48,102 +48,11 @@ import numpy as np
 import xarray as xr
 import xesmf as xe
 
-import scipy.sparse as sp
-import scipy.sparse.linalg as spla
-from scipy.sparse.csgraph import connected_components
-
 path_root = Path(__file__).parents[1]
 sys.path.append(str(path_root))
+from regrid_common import _fill_missing_horiz
 from scripts_common import get_provenance_metadata
 from mesh_generation.generate_mesh import mom6_mask_detection
-
-
-def fill_missing_data_laplace(
-    field: np.ndarray, mask: np.ndarray, periodic_lon_laplace: bool = True
-) -> np.ndarray:
-    """
-    Fill NaNs by solving a discrete Laplace problem over the wet domain.
-    Missing components with no finite boundary values remain NaN.
-
-    This is adapted from:
-    https://github.com/ACCESS-NRI/om3-scripts/blob/53c807d/chlorophyll/chl_climatology_and_fill.py,
-
-    which itself was originally derived from:
-    https://github.com/adcroft/interp_and_fill/blob/6d8fc06/Interpolate%20and%20fill%20SeaWIFS.ipynb
-
-    This implementation otherwise assumes a regular lat/lon grid (WOA),
-    hence tripolar topology is intentionally not handled here.
-
-    Periodic boundary conditions are supported in longitude only (global configuration).
-
-    For regional configurations, set periodic_lon_laplace=False is not implemented yet.
-    """
-    nj, ni = field.shape
-    work = np.where(mask > 0, field, np.nan)
-    missing_mask = np.isnan(field) & (mask > 0)
-    if not np.any(missing_mask):
-        return work
-    missing_j, missing_i = np.where(missing_mask)
-    n_missing = missing_j.size
-    ind = np.full((nj, ni), -1, dtype=np.int64)
-    ind[missing_j, missing_i] = np.arange(n_missing)
-
-    # Sparse matrix
-    A = sp.lil_matrix((n_missing, n_missing))
-    b = np.zeros(n_missing)
-    ld = np.zeros(n_missing)
-    touches_data = np.zeros(n_missing, dtype=bool)
-
-    def _process_neighbour(n: int, jn: int, in_: int) -> None:
-        """Process neighbour at (jn, in_) for row n."""
-        if mask[jn, in_] <= 0:
-            return
-
-        ld[n] -= 1
-        idx = ind[jn, in_]
-
-        if idx >= 0:
-            A[n, idx] += 1
-        else:
-            boundary_value = work[jn, in_]
-            b[n] -= boundary_value
-            touches_data[n] |= np.isfinite(boundary_value)
-
-    for n in range(n_missing):
-        j = missing_j[n]
-        i = missing_i[n]
-
-        if periodic_lon_laplace:
-            im1 = (i - 1) % ni  # west
-            ip1 = (i + 1) % ni  # east
-            _process_neighbour(n, j, im1)
-            _process_neighbour(n, j, ip1)
-        else:
-            # TODO handle non-periodic case if needed
-            raise NotImplementedError(
-                "Non-periodic longitude is not implemented yet. "
-                "Set periodic_lon_laplace=True for global grids."
-            )
-
-        if j > 0:
-            _process_neighbour(n, j - 1, i)  # south
-        if j < nj - 1:
-            _process_neighbour(n, j + 1, i)  # north
-
-    # Keep the original stabiliser: anchored components then match the
-    # previous solver bitwise. Without it they differ by ~1e-12 relative.
-    stabilizer = 1e-14
-    A[np.arange(n_missing), np.arange(n_missing)] = ld - stabilizer
-    A = A.tocsr()
-
-    # The missing-to-missing entries form the connectivity graph. Only
-    # components with known boundary values have a unique solution.
-    _, labels = connected_components(A, directed=False)
-    supported = np.isin(labels, labels[touches_data])
-    if np.any(supported):
-        x = spla.spsolve(A[supported][:, supported], b[supported])
-        work[missing_j[supported], missing_i[supported]] = x
-    return work
 
 
 def compute_needed_woa_source_cells(regridder, mom6_mask, source_shape):
@@ -276,10 +185,16 @@ def regrid_depth_var_to_mom6(
     # Allow filling in woa or needed cells
     woa_ocean = lambda1.values > 0
     fill_mask = woa_ocean | needed_woa_source_cells
-    depth_var_filled_np = fill_missing_data_laplace(
-        depth_var.values,
-        fill_mask,
-        periodic_lon_laplace=periodic_lon_laplace,
+    if not periodic_lon_laplace and np.any(fill_mask & np.isnan(depth_var.values)):
+        raise NotImplementedError(
+            "Non-periodic longitude is not implemented yet. "
+            "Set periodic_lon_laplace=True for global grids."
+        )
+
+    # Keep unsupported gaps distinct from a genuine zero roughness so we can
+    # reject them below if a wet MOM6 cell needs them.
+    depth_var_filled_np = _fill_missing_horiz(
+        depth_var.values, fill_mask, leave_unanchored=True
     )
 
     wet = np.asarray(mom6_mask) > 0
