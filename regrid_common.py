@@ -304,7 +304,7 @@ def _fill_missing_horiz(field, mask, top_bound="none", *, leave_unanchored=False
             b[n] -= field[jn, in_]
             if leave_unanchored:
                 # A measured zero anchors a region too, even when b[n] is zero.
-                touches_data[n] |= np.isfinite(field[jn, in_])
+                touches_data[n] = True
 
     nj, ni = field.shape
 
