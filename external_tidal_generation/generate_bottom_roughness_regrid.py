@@ -48,93 +48,11 @@ import numpy as np
 import xarray as xr
 import xesmf as xe
 
-import scipy.sparse as sp
-import scipy.sparse.linalg as spla
-
 path_root = Path(__file__).parents[1]
 sys.path.append(str(path_root))
+from regrid_common import _fill_missing_horiz
 from scripts_common import get_provenance_metadata
 from mesh_generation.generate_mesh import mom6_mask_detection
-
-
-def fill_missing_data_laplace(
-    field: np.ndarray, mask: np.ndarray, periodic_lon_laplace: bool = True
-) -> np.ndarray:
-    """
-    Fill nans smoothly by solving a discrete Laplace problem over the wet domain.
-
-    This is adapted from:
-    https://github.com/ACCESS-NRI/om3-scripts/blob/53c807d/chlorophyll/chl_climatology_and_fill.py,
-
-    which itself was originally derived from:
-    https://github.com/adcroft/interp_and_fill/blob/6d8fc06/Interpolate%20and%20fill%20SeaWIFS.ipynb
-
-    This implementation otherwise assumes a regular lat/lon grid (WOA),
-    hence tripolar topology is intentionally not handled here.
-
-    Periodic boundary conditions are supported in longitude only (global configuration).
-
-    For regional configurations, set periodic_lon_laplace=False is not implemented yet.
-    """
-    nj, ni = field.shape
-    # Find the missing points to fill (nan in field but mask > 0)
-    missing_mask = np.isnan(field) & (mask > 0)
-    if not np.any(missing_mask):
-        # no missing data to fill but also guarantee nans on dry cells
-        return np.where(mask > 0, field, np.nan)
-
-    # change nan to 0 for the sparse matrix construction
-    work = np.where(np.isnan(field), 0.0, field)
-    missing_j, missing_i = np.where(missing_mask)
-    n_missing = missing_j.size
-    ind = np.full((nj, ni), -1, dtype=np.int64)
-    ind[missing_j, missing_i] = np.arange(n_missing)
-
-    # Sparse matrix
-    A = sp.lil_matrix((n_missing, n_missing))
-    b = np.zeros(n_missing)
-    ld = np.zeros(n_missing)
-
-    def _process_neighbour(n: int, jn: int, in_: int) -> None:
-        """Process neighbour at (jn, in_) for row n."""
-        if mask[jn, in_] <= 0:
-            return
-
-        ld[n] -= 1
-        idx = ind[jn, in_]
-
-        if idx >= 0:
-            A[n, idx] = 1
-        else:
-            b[n] -= work[jn, in_]
-
-    for n in range(n_missing):
-        j = missing_j[n]
-        i = missing_i[n]
-
-        if periodic_lon_laplace:
-            im1 = (i - 1) % ni  # west
-            ip1 = (i + 1) % ni  # east
-            _process_neighbour(n, j, im1)
-            _process_neighbour(n, j, ip1)
-        else:
-            # TODO handle non-periodic case if needed
-            raise NotImplementedError(
-                "Non-periodic longitude is not implemented yet. "
-                "Set periodic_lon_laplace=True for global grids."
-            )
-
-        if j > 0:
-            _process_neighbour(n, j - 1, i)  # south
-        if j < nj - 1:
-            _process_neighbour(n, j + 1, i)  # north
-
-    stabilizer = 1e-14  # prevent singular matrix
-    A[np.arange(n_missing), np.arange(n_missing)] = ld - stabilizer
-    x = spla.spsolve(A.tocsr(), b)
-    work[missing_j, missing_i] = x
-    work = np.where(mask > 0, work, np.nan)
-    return work
 
 
 def compute_needed_woa_source_cells(regridder, mom6_mask, source_shape):
@@ -267,11 +185,31 @@ def regrid_depth_var_to_mom6(
     # Allow filling in woa or needed cells
     woa_ocean = lambda1.values > 0
     fill_mask = woa_ocean | needed_woa_source_cells
-    depth_var_filled_np = fill_missing_data_laplace(
-        depth_var.values,
-        fill_mask,
-        periodic_lon_laplace=periodic_lon_laplace,
+    if not periodic_lon_laplace and np.any(fill_mask & np.isnan(depth_var.values)):
+        raise NotImplementedError(
+            "Non-periodic longitude is not implemented yet. "
+            "Set periodic_lon_laplace=True for global grids."
+        )
+
+    # Keep unsupported gaps distinct from a genuine zero roughness so we can
+    # reject them below if a wet MOM6 cell needs them.
+    depth_var_filled_np = _fill_missing_horiz(
+        depth_var.values, fill_mask, leave_unanchored=True
     )
+
+    wet = np.asarray(mom6_mask) > 0
+    missing_required = needed_woa_source_cells & ~np.isfinite(depth_var_filled_np)
+    if np.any(missing_required):
+        weights = regridder.weights.data.tocsr()[:, missing_required.ravel()]
+        weights.eliminate_zeros()
+        affected = wet.ravel() & (np.diff(weights.indptr) > 0)
+        j, i = np.argwhere(missing_required)[0]
+        raise ValueError(
+            f"{np.count_nonzero(missing_required)} required WOA source cells have no "
+            f"finite h2 after Laplace filling ({np.count_nonzero(affected)} wet MOM6 "
+            f"targets affected). First missing source "
+            f"lon={source_lon.values[i]:.6f}, lat={source_lat.values[j]:.6f}."
+        )
 
     # A stored zero weight can still multiply its source value. Use a
     # finite placeholder where no wet target uses the source.
@@ -286,7 +224,6 @@ def regrid_depth_var_to_mom6(
 
     # Check for non-finite or negative h2 in wet MOM6 cells.
     h2 = target_ds["h2"].values
-    wet = np.asarray(mom6_mask) > 0
 
     bad_cells = wet & (~np.isfinite(h2) | (h2 < 0))
     n_bad = np.count_nonzero(bad_cells)

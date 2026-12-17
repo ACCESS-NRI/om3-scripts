@@ -16,6 +16,7 @@ import regionmask
 from scipy import ndimage
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
+from scipy.sparse.csgraph import connected_components
 
 from scripts_common import get_provenance_input_files
 
@@ -259,7 +260,7 @@ class Regrid_Common:
         forcing_regrid.to_netcdf(self.output_filename, unlimited_dims=unlimited_dims)
 
 
-def _fill_missing_horiz(field, mask, top_bound="none"):
+def _fill_missing_horiz(field, mask, top_bound="none", *, leave_unanchored=False):
     """
     Fill missing values using a sparse Laplacian solve.
     Adapted from https://github.com/adcroft/interp_and_fill/blob/main/Interpolate%20and%20fill%20SeaWIFS.ipynb
@@ -267,13 +268,17 @@ def _fill_missing_horiz(field, mask, top_bound="none"):
     Parameters
     ----------
     field : numpy.ndarray
-        Input data containing missing data
+        Input data with finite values at known cells and NaN at missing cells.
     mask : numpy.ndarray
-        Fill mask (0 or 1). Missing values are not filled where mask==1
+        Fill mask (0 or 1). Only cells with mask == 1 participate in the solve.
     top_bound : {"none", "tripole", "regular"}, optional
         Connectivity across the northern boundary. "none" uses only the south, west and east
         neighbours at the top row. "tripole" uses tripolar connectivity; "regular" uses a
         regular lat/lon pole. Default is "none".
+    leave_unanchored : bool, optional
+        An unanchored region is a connected group of missing cells with no
+        finite neighbour inside the mask. If True, leave these regions as NaN.
+        By default, solve all regions as before, which can fill them with zero.
 
     Returns
     -------
@@ -290,9 +295,13 @@ def _fill_missing_horiz(field, mask, top_bound="none"):
         idx = ind[jn, in_]
 
         if idx >= 0:
-            A[n, idx] = 1.0
+            # On a two-column grid, east and west refer to the same cell.
+            A[n, idx] += 1.0
         else:
             b[n] -= field[jn, in_]
+            if leave_unanchored:
+                # A known neighbour anchors the region even if its value is zero.
+                touches_data[n] = True
 
     nj, ni = field.shape
 
@@ -311,6 +320,10 @@ def _fill_missing_horiz(field, mask, top_bound="none"):
     # Index lookup for missing points
     missing_j, missing_i = np.where(missing_mask & (mask > 0))
     n_missing = missing_j.size
+    if n_missing == 0:
+        return np.where(mask, field, np.nan)
+    if leave_unanchored:
+        touches_data = np.zeros(n_missing, dtype=bool)
     ind = np.full(field.shape, -1, dtype=int)
     ind[missing_j, missing_i] = np.arange(n_missing)
 
@@ -352,10 +365,18 @@ def _fill_missing_horiz(field, mask, top_bound="none"):
 
     # Convert to CSR and solve
     A = A.tocsr()
-    x = spla.spsolve(A, b)
-
-    # Fill the missing values
-    field[missing_j, missing_i] = x
+    if leave_unanchored:
+        # A links neighbouring missing cells. One finite boundary value anchors
+        # the entire connected region, including cells far from that boundary.
+        _, labels = connected_components(A, directed=False)
+        anchored = np.isin(labels, labels[touches_data])
+        field[missing_j, missing_i] = np.nan
+        if np.any(anchored):
+            field[missing_j[anchored], missing_i[anchored]] = spla.spsolve(
+                A[anchored][:, anchored], b[anchored]
+            )
+    else:
+        field[missing_j, missing_i] = spla.spsolve(A, b)
 
     return np.where(mask, field, np.nan)
 
