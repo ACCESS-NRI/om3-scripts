@@ -268,7 +268,7 @@ def _fill_missing_horiz(field, mask, top_bound="none", *, leave_unanchored=False
     Parameters
     ----------
     field : numpy.ndarray
-        Input data containing missing data
+        Input data with finite values at known cells and NaN at missing cells.
     mask : numpy.ndarray
         Fill mask (0 or 1). Only cells with mask == 1 participate in the solve.
     top_bound : {"none", "tripole", "regular"}, optional
@@ -295,15 +295,12 @@ def _fill_missing_horiz(field, mask, top_bound="none", *, leave_unanchored=False
         idx = ind[jn, in_]
 
         if idx >= 0:
-            if leave_unanchored:
                 # On a two-column grid, east and west refer to the same cell.
                 A[n, idx] += 1.0
-            else:
-                A[n, idx] = 1.0
         else:
             b[n] -= field[jn, in_]
             if leave_unanchored:
-                # A measured zero anchors a region too, even when b[n] is zero.
+                # A known neighbour anchors the region even if its value is zero.
                 touches_data[n] = True
 
     nj, ni = field.shape

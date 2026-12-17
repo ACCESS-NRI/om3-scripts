@@ -81,6 +81,6 @@ def test_laplace_counts_both_periodic_neighbours_on_two_columns():
     values = np.array([[1.0, 4.0], [np.nan, np.nan]])
     wet = np.ones_like(values, dtype=bool)
 
-    result = _fill_missing_horiz(values, wet, leave_unanchored=True)
+    result = _fill_missing_horiz(values, wet, leave_unanchored=leave_unanchored)
 
     assert result[1] == pytest.approx([2.2, 2.8])
