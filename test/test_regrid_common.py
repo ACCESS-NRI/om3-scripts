@@ -65,19 +65,8 @@ def test_northern_boundary_can_anchor_a_component(top_bound, neighbour):
     assert result[-1, 1] == pytest.approx(3.0)
 
 
-def test_laplace_preserves_boundary_sum_order():
-    # Adding the two small values first keeps both contributions in float64.
-    values = np.array([[0.0, 1e16, 0.0], [1.0, np.nan, 1.0]])
-    wet = np.ones_like(values, dtype=bool)
-
-    default = _fill_missing_horiz(values, wet)
-    roughness = _fill_missing_horiz(values, wet, leave_unanchored=True)
-
-    assert default[1, 1] == 1e16 / (3 + 1e-14)
-    assert roughness[1, 1] == (1e16 + 2) / (3 + 1e-14)
-
-
-def test_laplace_counts_both_periodic_neighbours_on_two_columns():
+@pytest.mark.parametrize("leave_unanchored", [False, True])
+def test_laplace_counts_both_periodic_neighbours_on_two_columns(leave_unanchored):
     values = np.array([[1.0, 4.0], [np.nan, np.nan]])
     wet = np.ones_like(values, dtype=bool)
 

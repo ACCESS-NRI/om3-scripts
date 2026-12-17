@@ -295,8 +295,8 @@ def _fill_missing_horiz(field, mask, top_bound="none", *, leave_unanchored=False
         idx = ind[jn, in_]
 
         if idx >= 0:
-                # On a two-column grid, east and west refer to the same cell.
-                A[n, idx] += 1.0
+            # On a two-column grid, east and west refer to the same cell.
+            A[n, idx] += 1.0
         else:
             b[n] -= field[jn, in_]
             if leave_unanchored:
@@ -342,14 +342,10 @@ def _fill_missing_horiz(field, mask, top_bound="none", *, leave_unanchored=False
         jm1 = j - 1 if j > 0 else 0
         jp1 = j + 1 if j < nj - 1 else nj - 1
 
-        # Preserve both historical summation orders for bitwise reproducibility.
-        # Bottom roughness adds the southern neighbour after west and east.
-        if j > 0 and not leave_unanchored:
+        if j > 0:
             _process_neighbour(n, jm1, i)
         _process_neighbour(n, j, im1)
         _process_neighbour(n, j, ip1)
-        if j > 0 and leave_unanchored:
-            _process_neighbour(n, jm1, i)
         if j < nj - 1:
             _process_neighbour(n, jp1, i)
 
