@@ -55,12 +55,16 @@ from scripts_common import get_provenance_metadata
 from mesh_generation.generate_mesh import mom6_mask_detection
 
 
-def compute_needed_woa_source_cells(regridder, mom6_mask, source_shape):
+def compute_needed_woa_source_cells(
+    regridder, mom6_mask, source_shape, *, require_coverage=True
+):
     """
     Return a boolean mask on the woa grid (source grid).
 
     When True -> the source woa cell contributes via regridding weights,
     when False -> the source woa cell does not contribute to any wet MOM6 cell.
+
+    Set require_coverage=False when only the finite, nonzero footprint is needed.
     """
     # W (n_target, n_source) sparse matrix mapping source to target cells
     # target_flat = W source_flat
@@ -68,15 +72,17 @@ def compute_needed_woa_source_cells(regridder, mom6_mask, source_shape):
 
     wet_target = np.flatnonzero(np.asarray(mom6_mask).ravel() > 0)
     W_wet = W[wet_target].copy()
+    if not require_coverage:
+        W_wet.data[~np.isfinite(W_wet.data)] = 0.0
     W_wet.eliminate_zeros()
 
-    n_unmapped = np.count_nonzero(np.diff(W_wet.indptr) == 0)
+    if require_coverage:
+        n_unmapped = np.count_nonzero(np.diff(W_wet.indptr) == 0)
+        if n_unmapped:
+            raise ValueError(f"{n_unmapped} wet MOM6 cells have no regridding weights.")
 
-    if n_unmapped:
-        raise ValueError(f"{n_unmapped} wet MOM6 cells have no regridding weights.")
-
-    if not np.all(np.isfinite(W_wet.data)):
-        raise ValueError("Invalid regridding weights over wet MOM6 cells.")
+        if not np.all(np.isfinite(W_wet.data)):
+            raise ValueError("Invalid regridding weights over wet MOM6 cells.")
 
     needed_mask = np.zeros(np.prod(source_shape), dtype=bool)
     needed_mask[W_wet.indices] = True
@@ -146,9 +152,12 @@ def regrid_depth_var_to_mom6(
     method: str = "conservative_normed",
     periodic_regrid: bool = True,
     periodic_lon_laplace: bool = True,
+    omega_rad_s: float | None = None,
 ) -> xr.Dataset:
-    """
-    Regrid depth_var (on regular WOA lon/lat grid) onto MOM6 grid using xESMF.
+    """Regrid depth variance (on regular WOA lon/lat grid) onto MOM6 and apply the tidal latitude limit.
+
+    A known tidal frequency sets the poleward cutoff on MOM6 tracer centres.
+    Older intermediates without frequency metadata retain their behaviour.
     """
 
     source_lon = depth_var["lon"]
@@ -167,6 +176,17 @@ def regrid_depth_var_to_mom6(
     hgrid_xc = hgrid.x[::2, ::2]
     hgrid_yc = hgrid.y[::2, ::2]
 
+    wet = np.asarray(mom6_mask) > 0
+    tidal_wet = wet
+    if omega_rad_s is not None:
+        omega_rad_s = float(omega_rad_s)
+        if not np.isfinite(omega_rad_s) or omega_rad_s <= 0:
+            raise ValueError("omega_rad_s must be finite and positive.")
+        # Use the same sidereal day as in the intermediate generator.
+        max_coriolis = 2 * (2 * np.pi / 86164.0905)
+        critical_latitude = np.rad2deg(np.arcsin(min(omega_rad_s / max_coriolis, 1.0)))
+        tidal_wet = wet & ~(np.abs(hgrid_y.values) > critical_latitude)
+
     source_ds = build_source_ds(depth_var, lon=source_lon, lat=source_lat)
     target_ds = build_target_ds(mom6_mask, hgrid_x, hgrid_y, hgrid_xc, hgrid_yc)
 
@@ -177,14 +197,23 @@ def regrid_depth_var_to_mom6(
 
     regridder = xe.Regridder(source_ds, target_ds, **regridder_kwargs)
 
-    # compute which woa cells are needed
+    # Preserve the regridding geometry and only require sources for targets
+    # whose h2 will be used. Poleward targets receive a prescribed zero.
     needed_woa_source_cells = compute_needed_woa_source_cells(
-        regridder, mom6_mask, depth_var.shape
+        regridder, tidal_wet, depth_var.shape
     )
 
     # Allow filling in woa or needed cells
     woa_ocean = lambda1.values > 0
     fill_mask = woa_ocean | needed_woa_source_cells
+    poleward_wet = wet & ~tidal_wet
+    if np.any(poleward_wet):
+        # Preserve the fill domain so poleward-only sources can still connect
+        # equatorward gaps to their boundary values.
+        fill_mask |= compute_needed_woa_source_cells(
+            regridder, poleward_wet, depth_var.shape, require_coverage=False
+        )
+
     if not periodic_lon_laplace and np.any(fill_mask & np.isnan(depth_var.values)):
         raise NotImplementedError(
             "Non-periodic longitude is not implemented yet. "
@@ -197,12 +226,11 @@ def regrid_depth_var_to_mom6(
         depth_var.values, fill_mask, leave_unanchored=True
     )
 
-    wet = np.asarray(mom6_mask) > 0
     missing_required = needed_woa_source_cells & ~np.isfinite(depth_var_filled_np)
     if np.any(missing_required):
         weights = regridder.weights.data.tocsr()[:, missing_required.ravel()]
         weights.eliminate_zeros()
-        affected = wet.ravel() & (np.diff(weights.indptr) > 0)
+        affected = tidal_wet.ravel() & (np.diff(weights.indptr) > 0)
         j, i = np.argwhere(missing_required)[0]
         raise ValueError(
             f"{np.count_nonzero(missing_required)} required WOA source cells have no "
@@ -212,7 +240,7 @@ def regrid_depth_var_to_mom6(
         )
 
     # A stored zero weight can still multiply its source value. Use a
-    # finite placeholder where no wet target uses the source.
+    # finite placeholder where no target with active tides uses the source.
     depth_var_filled = xr.DataArray(
         np.where(needed_woa_source_cells, depth_var_filled_np, 0.0),
         dims=depth_var.dims,
@@ -222,10 +250,10 @@ def regrid_depth_var_to_mom6(
 
     target_ds["h2"] = regridder(depth_var_filled)
 
-    # Check for non-finite or negative h2 in wet MOM6 cells.
+    # Check for non-finite or negative h2 in wet MOM6 cells with active tides.
     h2 = target_ds["h2"].values
 
-    bad_cells = wet & (~np.isfinite(h2) | (h2 < 0))
+    bad_cells = tidal_wet & (~np.isfinite(h2) | (h2 < 0))
     n_bad = np.count_nonzero(bad_cells)
 
     if n_bad:
@@ -233,7 +261,11 @@ def regrid_depth_var_to_mom6(
             f"Regridding resulted in {n_bad} invalid h2 values in wet MOM6 cells."
         )
 
-    target_ds["h2"] = target_ds["h2"].where(target_ds["mask"] > 0, 0.0)
+    target_ds["h2"] = target_ds["h2"].where(tidal_wet, 0.0)
+    if omega_rad_s is not None:
+        target_ds.attrs.update(
+            omega_rad_s=omega_rad_s, critical_latitude_deg=critical_latitude
+        )
 
     # tidy up vars
     target_ds = target_ds.drop_vars(["lon_b", "lat_b", "mask"])
@@ -335,6 +367,7 @@ def main():
         hgrid_file=args.hgrid_file,
         method=args.method,
         periodic_regrid=args.periodic_regrid,
+        omega_rad_s=ds_woa_intermediate.attrs.get("omega_rad_s"),
     )
     print("Regridding done!")
 
